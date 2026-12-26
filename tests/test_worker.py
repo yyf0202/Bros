@@ -1,8 +1,12 @@
 """Offline worker tests. No installed agent, account or external endpoint required."""
 
 import contextlib
+import datetime
+import io
+import ipaddress
 import json
 import os
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -15,11 +19,11 @@ from pathlib import Path
 from unittest.mock import patch
 
 from worker import VERSION
-from worker.__main__ import pair, parse_args
+from worker.__main__ import main, pair, parse_args
 from worker.providers import AdapterError, Providers, decode_output, local_reply
 from worker.runtime import Worker, run_provider
 from worker.state import open_state, private_json
-from worker.transport import Rejected, Server, Unavailable, origin
+from worker.transport import Rejected, Server, Unavailable, origin, post
 
 ROOT = Path(__file__).resolve().parents[1]
 PROMPT = "角色\n[本话题最近对话]\nold\n[长期记忆]\n记住短句\n[待复核答复]\n测试版\n[当前问题]\n检查开场"
@@ -27,7 +31,7 @@ JOB = dict(run_id="r1", lease="mock-lease-id", provider="local", model="", promp
 
 
 @contextlib.contextmanager
-def endpoint(answer):
+def endpoint(answer, tls=None):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
@@ -42,10 +46,12 @@ def endpoint(answer):
             self.wfile.write(json.dumps(data, ensure_ascii=False).encode())
 
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    if tls:
+        httpd.socket = tls.wrap_socket(httpd.socket, server_side=True)
     loop = threading.Thread(target=httpd.serve_forever, args=(0.025,), daemon=True)
     loop.start()
     try:
-        yield f"http://127.0.0.1:{httpd.server_port}"
+        yield f"{'https' if tls else 'http'}://127.0.0.1:{httpd.server_port}"
     finally:
         httpd.shutdown()
         loop.join()
@@ -90,6 +96,202 @@ class WorkerTests(unittest.TestCase):
         )
         file.chmod(0o700)
         return str(file)
+
+    def test_pair_only_then_check_does_not_claim_update_or_consume_new_code(self):
+        calls = []
+
+        def answer(path, auth, body):
+            calls.append((path, auth, body))
+            if path.endswith("/pair"):
+                return 200, {"node_id": "unit-node", "token": "test-owner-token"}
+            if path.endswith("/check"):
+                return 200, {"node_id": "unit-node", "ok": True}
+            return 403, {}
+
+        with (
+            endpoint(answer) as url,
+            patch.dict(os.environ, {"HOME": str(self.tmp), "BROS_MANAGED": "1"}),
+            patch("worker.__main__.signal.signal"),
+            patch("worker.__main__.os.umask"),
+            patch("updater.resume_worker") as resume,
+            patch("worker.__main__.Worker") as worker,
+            contextlib.redirect_stdout(io.StringIO()) as output,
+        ):
+            args = [
+                "--server",
+                url,
+                "--state",
+                str(self.state),
+                "--name",
+                "test",
+                "--pair-only",
+                "--pair-stdin",
+                "--auto-update",
+            ]
+            with patch("sys.stdin", io.StringIO("once-code-123")):
+                self.assertEqual(main(args), 0)
+            with (
+                open_state(self.state) as (auth, journal),
+                patch("sys.stdin", io.StringIO("never-read")) as stream,
+            ):
+                previous = auth.read_bytes()
+                journal.reserve({"run_id": "pending"})
+                self.assertEqual(main(args), 0)
+                self.assertEqual(stream.tell(), 0)
+                self.assertEqual(auth.read_bytes(), previous)
+                self.assertEqual(journal.pending(), {"run_id": "pending"})
+            resume.assert_not_called()
+            worker.assert_not_called()
+        self.assertEqual([p for p, _, _ in calls], ["/api/worker/pair", "/api/worker/check"])
+        self.assertIsNone(calls[0][1])
+        self.assertIs(calls[0][2]["managed"], True)
+        self.assertIs(calls[0][2]["auto_update"], True)
+        self.assertEqual(calls[1][1:], ("Bearer test-owner-token", {}))
+        for private in ("once-code-123", "test-owner-token", "never-read"):
+            self.assertNotIn(private, output.getvalue())
+
+    def test_check_failure_preserves_auth_no_repair_or_poll(self):
+        self.server.url = "https://test.invalid"
+        with open_state(self.state) as (path, _):
+            path.write_text(
+                json.dumps({"server": self.server.url, "node_id": "unit", "token": "test-auth"})
+            )
+            path.chmod(0o600)
+            original = path.read_bytes()
+            args = parse_args(["--pair-only", "--pair-stdin"])
+            for response, error in (
+                (Rejected(404), None),
+                (Rejected(401), Rejected),
+                (Unavailable(), Unavailable),
+                ({"ok": True, "node_id": "other"}, ValueError),
+                ({"ok": False, "node_id": "unit"}, ValueError),
+            ):
+                self.server.responses["check"] = response
+                self.server.calls.clear()
+                with (
+                    contextlib.redirect_stderr(io.StringIO()),
+                    self.assertRaises(error) if error else contextlib.nullcontext(),
+                ):
+                    pair(self.server, path, args, self.local)
+                self.assertEqual(self.server.calls, [("check", {})])
+                self.assertEqual(path.read_bytes(), original)
+
+    def test_legacy_validation_fallback_once_per_operation(self):
+        self.server.url = "https://test.invalid"
+
+        def legacy_pair(payload):
+            if "managed" in payload:
+                raise Rejected(422)
+            return {"node_id": "unit", "token": "fake-bearer"}
+
+        def legacy_poll(payload):
+            if "auto_update" in payload:
+                raise Rejected(422)
+            return {"job": None}
+
+        self.server.responses.update(pair=legacy_pair, poll=legacy_poll)
+        with (
+            patch.dict(os.environ, {"BROS_MANAGED": "1"}),
+            patch("sys.stdin", io.StringIO("mock-code-123\nsecond-code")),
+            open_state(self.state) as (path, journal),
+        ):
+            pair(
+                self.server,
+                path,
+                parse_args(["--pair-stdin", "--auto-update", "--name", "node"]),
+                self.local,
+            )
+            self.assertEqual(sys.stdin.read(), "second-code")
+            self.assertFalse(self.worker(journal, auto_update=True).poll())
+            self.assertEqual(private_json(path)["node_id"], "unit")
+        self.assertEqual([op for op, _ in self.server.calls], ["pair", "pair", "poll", "poll"])
+        for first, second in [(0, 1), (2, 3)]:
+            old = self.server.calls[second][1]
+            self.assertFalse({"managed", "auto_update"}.intersection(old))
+            self.assertEqual(self.server.calls[first][1], dict(old, managed=True, auto_update=True))
+        self.assertEqual(self.server.calls[1][1]["code"], "mock-code-123")
+
+    def test_never_retry_ambiguous_pair_or_invalid_old_request(self):
+        self.server.url = "https://test.invalid"
+        with open_state(self.state) as (path, journal), patch.dict(os.environ, {"BROS_MANAGED": "true"}):
+            for failure in (Unavailable(), Rejected(401), Rejected(422), Rejected(409), Rejected(503)):
+                self.server.calls.clear()
+                self.server.responses["pair"] = self.server.responses["poll"] = failure
+                expected = 2 if getattr(failure, "status", None) == 422 else 1
+                with patch("sys.stdin", io.StringIO("mock-pair-code")), self.assertRaises(type(failure)):
+                    pair(self.server, path, parse_args(["--pair-stdin"]), self.local)
+                self.assertEqual(len(self.server.calls), expected)
+                self.assertFalse(path.exists())
+                self.assertIs(self.server.calls[0][1]["managed"], False)
+                self.assertIs(self.server.calls[0][1]["auto_update"], False)
+                self.server.calls.clear()
+                with self.assertRaises(type(failure)):
+                    self.worker(journal).poll()
+                self.assertEqual(len(self.server.calls), expected)
+                self.assertIs(self.server.calls[0][1]["managed"], False)
+                self.assertIs(self.server.calls[0][1]["auto_update"], False)
+
+    def synthetic_tls(self, host):
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+
+        key = ec.generate_private_key(ec.SECP256R1())
+        name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "Synthetic")])
+        now = datetime.datetime.now(datetime.UTC)
+        cert = (
+            x509.CertificateBuilder()
+            .subject_name(name)
+            .issuer_name(name)
+            .public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - datetime.timedelta(minutes=1))
+            .not_valid_after(now + datetime.timedelta(hours=1))
+            .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+            .add_extension(
+                x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address(host))]), critical=False
+            )
+            .sign(key, hashes.SHA256())
+        )
+        pem = self.tmp / "synthetic.pem"
+        priv = self.tmp / "synthetic.key"
+        pem.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+        priv.write_bytes(
+            key.private_bytes(
+                serialization.Encoding.PEM,
+                serialization.PrivateFormat.PKCS8,
+                serialization.NoEncryption(),
+            )
+        )
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(pem, priv)
+        return ctx, pem
+
+    def test_hub_ca_is_local_to_connection_and_hostname_verified(self):
+        calls = []
+
+        def answer(path, auth, body):
+            calls.append(path)
+            return 200, {"ok": True, "node_id": "test-node"}
+
+        tls, pem = self.synthetic_tls("127.0.0.1")
+        self.assertEqual(parse_args(["--ca-file", str(pem)]).ca_file, pem)
+        with self.assertRaisesRegex(ValueError, "tls_required"):
+            Server("http://127.0.0.1", ca_file=pem)
+        with self.assertRaisesRegex(ValueError, "invalid_ca_file"):
+            Server("https://127.0.0.1", ca_file=self.tmp / "missing")
+        with endpoint(answer, tls=tls) as base:
+            secure = Server(base, ca_file=pem)
+            self.assertTrue(secure.call("check", {})["ok"])
+            with self.assertRaises(Unavailable):
+                Server(base).call("check", {})
+            with self.assertRaises(Unavailable):
+                post(base, "/api/paid", {})
+        wrong, wrong_pem = self.synthetic_tls("192.0.2.1")
+        with endpoint(answer, tls=wrong) as base:
+            with self.assertRaises(Unavailable):
+                Server(base, ca_file=wrong_pem).call("check", {})
+        self.assertEqual(calls, ["/api/worker/check"])
 
     def test_origin_and_no_redirect(self):
         self.assertEqual(origin("http://localhost:123/"), "http://127.0.0.1:123")

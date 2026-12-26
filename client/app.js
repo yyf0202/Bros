@@ -84,7 +84,7 @@ const icons = {
   "Cloud": "<path d=\"M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z\"/>"
 }
 
-const CURRENT_VERSION = '0.1.0'
+const CURRENT_VERSION = '0.2.0'
 const $ = selector => document.querySelector(selector)
 const shell = $('#shell'), sheet = $('#sheet'), scrollArea = $('#scroll')
 const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))
@@ -123,6 +123,11 @@ const botName = id => person(id)?.name || '伙伴'
 const project = id => by(db.projects, id)
 const projectName = id => project(id)?.name || '私聊'
 const node = id => by(db.nodes,id)
+function nodeTitle(n) {
+  if(!n) return ''
+  const duplicate=db.nodes.some(other=>other.id!==n.id&&other.name===n.name)
+  return (n.name||'未命名设备')+(duplicate?' · '+n.id.slice(-6):'')
+}
 const titleOf = id => by(db.threads,id)?.title || '对话'
 const current = () => view.page==='thread' ? by(db.threads,view.id) : null
 const context = () => current()?.project_id || (view.page==='project' ? view.id : view.project_id) || null
@@ -139,8 +144,22 @@ const online = n => n?.online && !n.revoked
 const nodeCount = () => db.nodes.filter(online).length
 function routes() {
   return db.nodes.filter(online).flatMap(n=>n.providers.map(provider=>({
-    id:n.id+'/'+provider,node_id:n.id,provider,label:n.name+' · '+channel(provider)
+    id:n.id+'/'+provider,node_id:n.id,provider,label:nodeTitle(n)+' · '+channel(provider)
   })))
+}
+// Only an explicit choice can enable routing. Never include it in the defaults.
+const autoProviders=['codex','agy','kimi']
+function automaticRoutes() {
+  return autoProviders.filter(p=>db.routing?.[p]).map(provider=>{
+    const {node_id,reason}=db.routing[provider]
+    const candidate=node(node_id)
+    const preview=online(candidate)&&candidate.providers.includes(provider)?candidate:null
+    return {id:'auto/'+provider,node_id:'auto',provider,preview,reason,
+      label:'自动选机 · '+channel(provider)}
+  })
+}
+function autoSummary(r) {
+  return r.preview?'当前推荐「'+nodeTitle(r.preview)+'」':r.reason||'当前没有可用的 '+channel(r.provider)+' 设备'
 }
 function draft() {
   const key = draftId()
@@ -148,13 +167,13 @@ function draft() {
     const bot = current()?.bot_id || view.bot_id || allowed(context())[0]
     const last = current() && matching(view.id).find(r=>r.kind==='answer')
     const all = routes()
-    const chosen = last && last.provider!=='api' ? last.node_id+'/'+last.provider :
+    const chosen = last && last.provider!=='api' && last.node_id!=='auto' ? last.node_id+'/'+last.provider :
       (all.find(r=>r.provider==='local') || all.find(r=>r.provider!=='api'))?.id
     drafts.set(key, {bot_id:bot, route:chosen || '', text:'', reviewer_id:'', use_memory:false, model:last && last.provider!=='api' ? last.model || '' : ''})
   }
   return drafts.get(key)
 }
-const route = d => routes().find(r=>r.id===d.route)
+const route = d => (d.route.startsWith('auto/')?automaticRoutes():routes()).find(r=>r.id===d.route)
 function toast(text) {
   const box = $('#toast')
   box.hidden = false; box.textContent = text
@@ -242,13 +261,29 @@ function threadRows(list) {
 function tabs(items) {
   return `<div class="tabs">${items.map(([key,title])=>btn('filter:'+key,esc(title),filter===key?'active':'','',`aria-pressed="${filter===key}"`)).join('')}</div>`
 }
+function joinGuide(join) {
+  if(join?.mode==='ssh') return {
+    mac:true,title:'SSH 自动接入',
+    intro:'新 Mac 需能通过 SSH 密钥登录本机。安装后会自动维护隧道。',
+    help:'请确保两台 Mac 在同一局域网，新 Mac 已安装 Git 和 uv，并能通过 SSH 密钥登录此主机。在新 Mac 的终端运行下方命令。Bros 会自动维护隧道，无需手动转发。'
+  }
+  if(join?.mode==='lan') return {
+    mac:true,title:'局域网接入',intro:'在新 Mac 上先运行安装命令。',
+    help:'请先安装 Git 和 uv，再把命令粘贴到新 Mac 的终端。默认使用主机名，接入后会在登录时启动。'
+  }
+  return {
+    mac:false,title:'本机与 SSH 接入',intro:'远程设备需要先配置 SSH 隧道。',
+    help:'在已安装 Bros 的电脑上启动节点。远程接入时请先将节点服务通过 SSH 隧道转发到本地，再启动节点。'
+  }
+}
 function onboarding() {
   const connected=routes().length>0
+  const {mac}=joinGuide(db.join)
   const headline=connected?'从第一条消息开始':'接入你的第一台电脑'
   const info=connected ?
     '发给'+botName('he')+'一个问题，或选个项目，让项目里的伙伴接手。发送前可以换电脑和通道。':
-    '工作在接入的电脑上运行。先生成配对码，再到那台电脑完成连接。'
-  return `<div class="intro"><div class="art" aria-hidden="true">${avatar('he')}<i></i>${stamp('Server')}<i></i>${stamp('Laptop')}</div><h2>${headline}</h2><p>${esc(info)}</p><div class="actions">${connected?btn('chat:he','找'+esc(botName('he'))+icon('ArrowUpRight',16),'primary'):btn('pair',icon('Link2',16)+'生成配对码','primary')}${btn('addProject',icon('FolderPlus',16)+'新建项目','outline')}</div></div>`
+    mac?'在新 Mac 上运行安装命令，再用一次性配对码接入。':'工作在接入的电脑上运行。先生成配对码，再到那台电脑完成连接。'
+  return `<div class="intro"><div class="art" aria-hidden="true">${avatar('he')}<i></i>${stamp('Server')}<i></i>${stamp('Laptop')}</div><h2>${headline}</h2><p>${esc(info)}</p><div class="actions">${connected?btn('chat:he','找'+esc(botName('he'))+icon('ArrowUpRight',16),'primary'):btn(mac?'pair':'pairNow',icon('Link2',16)+(mac?'接入新 Mac':'生成配对码'),'primary')}${btn('addProject',icon('FolderPlus',16)+'新建项目','outline')}</div></div>`
 }
 function home() {
   const all=ordered(db.runs), groups=[['active','进行中',active,'LoaderCircle'],['attention','需处理',attention,'AlertCircle'],['done','已完成',r=>r.status==='succeeded','CircleCheck']]
@@ -347,8 +382,15 @@ function expireQuotas() {
   }
   if(isFinite(deadline)) quotaTimer=setTimeout(expireQuotas,Math.ceil((deadline-now)*1000))
 }
+function nodeService(n) {
+  if(n.revoked) return ''
+  const managed=n.managed==null?'后台状态未知':n.managed?'登录后常驻':'未启用登录常驻'
+  const upgrades=n.auto_update==null?'自动更新状态未知':n.auto_update?'自动更新已开启':'自动更新已关闭'
+  return `<small>${managed} · ${upgrades}</small>`
+}
 function nodes() {
   const u=db.update
+  const guide=joinGuide(db.join)
   let release=''
   if(u?.available) {
     release=`<div class="notice">${CURRENT_VERSION===u.version?'已更新至':'可更新至'} ${esc(u.version)} `
@@ -356,22 +398,26 @@ function nodes() {
     release+='</div>'
   }
   const items=db.nodes.map(n=>`<div class="detail">
-    <div class="row">${stamp('Monitor')}<b class="slot break">${esc(n.name)}</b><span class="inline small">${dot(online(n))}${n.revoked?'已撤销':n.online?'在线':'离线'}</span></div>
+    <div class="row">${stamp('Monitor')}<b class="slot break">${esc(nodeTitle(n))}</b><span class="inline small">${dot(online(n))}${n.revoked?'已撤销':n.online?'在线':'离线'}</span></div>
     <div class="tags">${n.providers.map(p=>`<span class="badge">${esc(channel(p))}</span>`).join('')}</div>
+    ${nodeService(n)}
     <div id="quota-${esc(n.id)}">${quotaPanel(n)}</div>
-    <div class="between"><small>版本 ${esc(n.version)} · 上次连接 ${when(n.last_seen)}</small>${n.revoked?'':btn('revoke:'+n.id,'撤销接入','slim danger')}</div></div>`).join('')
+    <div class="between"><small>版本 ${esc(n.version||'未知')} · 上次连接 ${when(n.last_seen)||'未知'}</small>${n.revoked?'':btn('revoke:'+n.id,'撤销接入','slim danger')}</div></div>`).join('')
   return heading('设备与订阅',nodeCount()+' 台在线',btn('pair',icon('Link2',16)+'接入设备','primary'))+
+    `<div class="notice between"><div class="slot"><b>${guide.title}</b><p class="explain">${guide.intro}</p></div>${btn('pairNow',icon('Link2',14)+'生成配对码','outline slim')}</div>`+
     (items||blank('Laptop','接入一台电脑，才能把任务交给伙伴。'))+
-    section('使用本机订阅',`<div class="stack compact explain"><p>设备上报可用通道。Codex 和 Antigravity 的额度需手动查询，结果最多保留 5 分钟。未返回的数据请在对应工具内核对。</p><p>离线整理仅用于检查消息、记忆和复核流程，不调用 AI。任务不会自动切换到付费 API。</p></div>`)+
+    section('使用本机订阅',`<div class="stack compact explain">${db.routing?'<p>可在对话设置中为 Codex、Antigravity 或 Kimi Code 开启自动选机。优先考虑较短的队列，再参考已知额度。发送前会请你确认本次设备。</p>':''}<p>Codex 和 Antigravity 的额度需手动查询，结果最多保留 5 分钟。未返回的数据请在对应工具内核对。</p><p>离线整理仅用于检查消息、记忆和复核流程，不调用 AI。任务不会自动切换到付费 API。</p></div>`)+
     section('版本',release+`<div class="explain">客户端自动更新${u?.enabled?'已开启':'已关闭'} · Bros ${CURRENT_VERSION} · 服务器 ${esc(db.server_version||db.version||'未知')}</div>`,btn('sync',icon('RefreshCw',14)+'刷新','slim'))
 }
 
 function closeSheet() {
+  clearPairing()
   if(sheet.open) sheet.close()
   sheet.innerHTML=''
   dialogTask=null; traceId=''
 }
 function dialog(title,body,onSubmit=null,label='保存',red=false) {
+  clearPairing()
   dialogTask=onSubmit; traceId=''
   sheet.innerHTML=`<div class="between modalHead"><h2 id="sheet-title">${esc(title)}</h2>${ib('close','X','关闭')}</div>
     <form class="dialogbody stack" autocomplete="off">${body}<div class="error" role="alert"></div>
@@ -442,15 +488,61 @@ function confirmAction(title,desc,label,path) {
     closeSheet(); await sync(true)
   },label,true)
 }
-async function pair() {
+const legacyCommand='python3 -m worker --server http://127.0.0.1:48742 --state ~/.bros/worker --name 我的电脑 --providers local,codex --pair-stdin'
+let pairing=null, pairTimer=null
+function clearPairing() {
+  if(pairTimer!==null) clearInterval(pairTimer)
+  pairing=null;pairTimer=null
+}
+function pairingIntro(join) {
+  const {mac,help}=joinGuide(join)
+  const cmd=join?join.command:legacyCommand
+  const heading=mac?'在新 Mac 上运行安装命令':'在本机或通过 SSH 连接'
+  return `<div class="stack compact"><div class="between"><b>1. ${heading}</b>${cmd?btn('copycmd',icon('Copy',14)+'复制命令','outline slim'):''}</div>
+    <p class="explain">${help}</p>
+    ${cmd?`<pre id="command">${esc(cmd)}</pre>`:mac?'<p class="callout">暂时没有可用的安装命令。请检查局域网连接。</p>':''}
+    ${!join?'<small>按实际安装的工具调整名称和通道。仅检查连接时可只保留 local。</small>':''}
+    ${mac&&join.address?`<small>连接到 ${esc(join.address)}</small>`:''}</div>`
+}
+function pairAction(expired=false) {
+  return `<div class="between"><small>${expired?'配对码已过期':'一次有效，5 分钟后过期'}</small>${btn('generateCode',expired?'重新生成':'生成配对码','primary')}</div>`
+}
+function pair(withCode=false) {
+  dialog('接入设备',pairingIntro(db.join)+`<div class="stack compact">
+    <b>2. 等终端提示后再粘贴配对码</b>
+    <p class="explain">请只在受信任的电脑上使用。不要把配对码写进命令或发给其他人。</p>
+    <div id="pairStep">${pairAction()}</div></div>`)
+  if(withCode||!db.join) return generateCode()
+}
+async function generateCode() {
   const result=await api('nodes/pair',{})
-  const cmd='python3 -m worker --server http://127.0.0.1:48742 --state ~/.bros/worker --name 我的电脑 --providers local,codex --pair-stdin'
-  dialog('接入设备',`<p class="explain">在已安装 Bros 的电脑上运行以下命令。另一台电脑需要先通过 SSH 隧道连接服务器。</p>
-    <div class="stack compact"><div class="between"><b>1. 运行命令</b>${btn('copycmd',icon('Copy',14)+'复制命令','slim')}</div><pre id="command">${esc(cmd)}</pre>
-    <p class="explain">按实际安装的工具调整设备名称和通道。仅检查连接时可只保留 local。</p></div>
-    <div class="stack compact"><b>2. 等待提示，再粘贴配对码</b><pre class="code">${esc(result.code)}</pre>
-    <small>一次有效，到 ${when(result.expires_at)} 过期。请勿把配对码写进命令行或分享给他人。</small></div>
-    <div class="modalEnd">${btn('nodes','查看设备','primary')}</div>`)
+  clearPairing()
+  pairing={id:result.pairing_id,expires:result.expires_at}
+  $('#pairStep').innerHTML=`<div class="stack compact">
+    <pre class="code" id="pairCode">${esc(result.code)}</pre>
+    <div class="between"><small id="remaining"></small>${btn('copycode',icon('Copy',14)+'复制配对码','primary')}</div>
+    <small>${pairing.id?'等待设备接入…':'完成后请到设备列表核对状态。'}</small>
+    ${pairing.id?'':btn('nodes','查看设备','outline')}</div>`
+  pairTimer=setInterval(refreshPairing,1000)
+  refreshPairing()
+  $('#pairStep')?.scrollIntoView?.({block:'nearest'})
+}
+function refreshPairing() {
+  if(!pairing||!sheet.open) return
+  const n=pairing.id&&db.nodes.find(n=>n.pairing_id===pairing.id)
+  if(n) {
+    dialog('设备已接入',`<div class="stack compact"><div class="row">${stamp('Monitor')}<b class="slot">${esc(nodeTitle(n))}</b><span class="inline">${dot(online(n))}${n.revoked?'已撤销':online(n)?'在线':'离线'}</span></div>
+      <div class="tags">${n.providers.map(p=>`<span class="badge">${esc(channel(p))}</span>`).join('')}</div>
+      ${nodeService(n)}</div><div class="modalEnd">${btn('nodes','查看设备','primary')}</div>`)
+    return
+  }
+  const left=Math.ceil(pairing.expires-Date.now()/1000)
+  if(!(left>0)) {
+    clearPairing()
+    $('#pairStep').innerHTML=pairAction(true)
+    return
+  }
+  $('#remaining').textContent=`剩余 ${Math.floor(left/60)}:${String(left%60).padStart(2,'0')}`
 }
 function create() {
   dialog('新建',`<div class="items">${row('new:',stamp('Lock'),'私聊','从项目外开始')+
@@ -471,21 +563,35 @@ function treeOptions() {
   const groups=[['','所有对话'],['run','进行中'],...db.bots.map(b=>[b.id,b.name])]
   dialog('筛选对话','<div class="items">'+groups.map(([key,text])=>row('tree:'+key,person(key)?avatar(key):icon(key?'LoaderCircle':'ListChecks'),text,'',treeFilter===key?icon('Check'):'')).join('')+'</div>')
 }
+function routeOptions(d) {
+  const fixed=routes(), auto=automaticRoutes()
+  const group=(title,items)=>items.length?
+    `<optgroup label="${title}">${items.map(r=>option(r.id,r.label,d.route)).join('')}</optgroup>`:''
+  return option('',fixed.length||auto.length?'请选择设备和通道':'暂时没有可用的设备',route(d)?.id||'')+
+    group('指定设备',fixed)+group('自动选机 · 固定通道',auto)
+}
+function describeRoute(c) {
+  if(!c) return '请在设备与订阅中核对连接。'
+  if(c.node_id==='auto') return autoSummary(c)+'。问题和相关上下文可能发往任一支持 '+channel(c.provider)+' 的可信设备。使用设备默认模型，每次发送前确认，不跨通道。'
+  if(c.provider==='local') return '离线整理只检查链路，会回显内容，不调用 AI。'
+  if(c.provider==='api') return '付费 API 每次发送前需要确认。'
+  return '使用所选电脑的本机 CLI，可能消耗订阅额度。'
+}
 function settings() {
-  const d=draft(), people=allowed(context()), choice=routes()
-  const selected=route(d)
-  const opts=option('',choice.length?'请选择设备和通道':'暂时没有可用的设备',selected?.id||'')+choice.map(r=>option(r.id,r.label,d.route)).join('')
+  const d=draft(), people=allowed(context())
   dialog('对话设置',
     (current()?'':field('对话标题 · 可选',`<input name="title" maxlength="160" placeholder="默认取第一条消息的前 32 个字" value="${esc(d.title)}">`))+
     field('负责人',pick('bot_id',botOptions(people,d.bot_id)))+
-    field('设备与通道',pick('route',opts))+
+    field('设备与通道',pick('route',routeOptions(d)))+
     '<p id="routeInfo" class="explain"></p>'+
     field('模型名称 · 可选',`<input name="model" maxlength="100" placeholder="沿用设备默认模型" value="${esc(d.model)}">`)+
     field('单次复核',pick('reviewer_id','',false))+
     '<p class="explain">复核者会在同一设备和通道收到本次问题和答复，不另附历史对话，答复中可能引用历史内容。</p>'+
     `<label class="check"><input type="checkbox" name="memory" ${d.use_memory?'checked':''}>使用各自范围内的长期记忆</label>
     <p class="explain">负责人还可参考自己在这里最近的 5 轮成功对话。</p>`,f=>{
-      const name=(f.get('model')||'').trim()
+      const selected=route({route:f.get('route')||''})
+      if(!selected) fail('所选设备或通道已不可用，请重新选择。')
+      const name=selected.node_id==='auto'?'':(f.get('model')||'').trim()
       if(!/^[A-Za-z0-9_.:/-]{0,100}$/.test(name)) fail('请输入有效的模型名称，例如工具中显示的模型 ID。')
       if(f.has('title')) d.title=f.get('title').trim()
       d.bot_id=f.get('bot_id');d.route=f.get('route');d.model=name
@@ -495,9 +601,9 @@ function settings() {
   const b=$('[name=bot_id]'), rev=$('[name=reviewer_id]'), r=$('[name=route]'), model=$('[name=model]')
   function reviewers(id) { rev.innerHTML=option('','本次不复核','')+botOptions(people.filter(x=>x!==b.value),id) }
   function help() {
-    const c=choice.find(x=>x.id===r.value)
-    model.parentElement.hidden=model.disabled=!c||c.provider==='local'
-    $('#routeInfo').textContent=!c?'请在设备与订阅中核对连接。':c.provider==='local'?'离线整理只检查链路，会回显内容，不调用 AI。':c.provider==='api'?'付费 API 每次发送前需要确认。':'使用所选电脑的本机 CLI，可能消耗订阅额度。'
+    const c=route({route:r.value})
+    model.parentElement.hidden=model.disabled=!c||c.provider==='local'||c.node_id==='auto'
+    $('#routeInfo').textContent=describeRoute(c)
   }
   reviewers(d.reviewer_id);help()
   b.onchange=()=>reviewers(rev.value)
@@ -508,7 +614,7 @@ function settings() {
 const inChat=()=>view.page==='new'||view.page==='thread'
 const tasks=()=>current()?matching(view.id):[]
 const eventsFor=id=>detail?.events.filter(e=>e.run_id===id)||[]
-const summary=r=>[botName(r.bot_id),node(r.node_id)?.name,channel(r.provider),r.model].filter(Boolean).join(' · ')
+const summary=r=>[botName(r.bot_id),nodeTitle(node(r.node_id)),channel(r.provider),r.model].filter(Boolean).join(' · ')
 function message(m) {
   const mine=m.role==='user',r=by(db.runs,m.run_id)
   const side=r?.kind==='review'?' · 复核':''
@@ -557,7 +663,7 @@ function composer() {
   const d=draft(), r=route(d), busyThread=tasks().some(active)
   const fallback=routes().length?'选择设备与通道':'接入设备'
   const prompt=busyThread?'可以先写草稿，任务结束后再发':'把问题或任务交给'+botName(d.bot_id)+'…'
-  const hint=!r?'选择一台在线设备后再发。':r.provider==='local'?'离线整理仅检查流程，不调用 AI。':r.provider==='api'?'付费 API，发送前将单独确认。':'将使用这台电脑的 CLI，可能消耗订阅额度。'
+  const hint=!r?'选择一台在线设备后再发。':r.node_id==='auto'?autoSummary(r):r.provider==='local'?'离线整理仅检查流程，不调用 AI。':r.provider==='api'?'付费 API，发送前将单独确认。':'将使用这台电脑的 CLI，可能消耗订阅额度。'
   return `<div class="wrap">${d.reviewer_id?`<div class="cross">${btn('dropReviewer',icon('ShieldCheck',14)+trim('本次请'+botName(d.reviewer_id)+'复核')+icon('X',13),'outline','取消单次复核')}</div>`:''}
     <div class="compose"><textarea id="write" rows="2" maxlength="12000" aria-label="消息" placeholder="${esc(prompt)}" ${busy?'readonly':''}></textarea>
     <div class="composetools">
@@ -566,14 +672,19 @@ function composer() {
     ${btn('settings',icon('SlidersHorizontal',16),'icon','对话设置与单次复核')}
     ${btn('send',icon('ArrowUp',18),'primary send',busyThread?'等待当前任务结束':'发送',busy||busyThread||!d.text.trim()?'disabled':'')}
     </div></div>
-    <div class="hint"><span class="slot">${hint}</span>${btn('memoryToggle',icon(d.use_memory?'BookOpen':'EyeOff',14)+(d.use_memory?'记忆已开':'记忆已关'),'plain','切换长期记忆',`aria-pressed="${d.use_memory}"`)}</div></div>`
+    <div class="hint"><span class="slot trim" title="${esc(hint)}">${esc(hint)}</span>${btn('memoryToggle',icon(d.use_memory?'BookOpen':'EyeOff',14)+(d.use_memory?'记忆已开':'记忆已关'),'plain','切换长期记忆',`aria-pressed="${d.use_memory}"`)}</div></div>`
 }
 function payload(d,r) {
-  const body={bot_id:d.bot_id,node_id:r.node_id,provider:r.provider,model:d.model,text:d.text.trim(),
+  const auto=r.node_id==='auto'
+  if(auto&&(!autoProviders.includes(r.provider)||!r.preview)) fail('请先确认可用设备。')
+  const body={bot_id:d.bot_id,node_id:r.node_id,provider:r.provider,model:auto?'':d.model,text:d.text.trim(),
     use_memory:d.use_memory,reviewer_id:d.reviewer_id||null}
   if(r.provider==='api') body.allow_paid=true
+  // A recommendation can change between attempts, even after a successful send
+  // whose response was lost. Retain the original request ID for the same work.
   const signature=JSON.stringify(body)
   if(d.signature!==signature) {d.request=crypto.randomUUID();d.signature=signature}
+  if(auto) body.preview_node_id=r.preview.id
   return {...body,request_id:d.request}
 }
 async function startSend() {
@@ -584,18 +695,28 @@ async function startSend() {
   if(!team.includes(d.bot_id)||d.reviewer_id&&!team.includes(d.reviewer_id)) {
     settings();fail('团队已变动，请重新确认负责人和复核伙伴。')
   }
-  const paid=r.provider==='api'
-  if(!paid&&!d.reviewer_id) return send(d,r)
+  const paid=r.provider==='api', auto=r.node_id==='auto'
+  if(auto&&!r.preview) fail(autoSummary(r))
+  if(!auto&&!paid&&!d.reviewer_id) return send(d,r)
+  const destination=auto?`<div class="stack compact">
+    <h3>本次发往 ${esc(nodeTitle(r.preview))}</h3>
+    ${r.reason?`<small>${esc(r.reason)}</small>`:''}
+    <p>这台设备会收到问题、负责人相关的近期对话${d.use_memory?'和适用的记忆':''}。只使用 ${esc(channel(r.provider))} 默认模型，可能消耗订阅额度。设备变化时会请你重新确认。</p></div>`:''
   const review=d.reviewer_id?`<p>${esc(botName(d.reviewer_id))}将在同一通道复核一次，只收到本次问题与答复${d.use_memory?'，以及自己可用的记忆':''}。不会直接收到过往对话，答复本身可能引用历史内容。</p>`:''
   const fee=paid?`<label class="check callout"><input name="allow_paid" type="checkbox" required>允许本次使用付费 API${d.reviewer_id?'，包括一次回答和一次复核':''}。费用按服务商实际用量计算。</label>`:''
-  dialog(paid?'确认付费调用':'授权单次复核',`<div class="note">${esc(botName(d.bot_id)+' · '+r.label)}</div>${review}${fee}`,
+  dialog(auto?'确认执行设备':paid?'确认付费调用':'授权单次复核',`<div class="note">${esc(botName(d.bot_id)+' · '+r.label)}</div>${destination}${review}${fee}`,
     async f=>{
       if(paid&&!f.has('allow_paid')) fail('请确认付费调用')
+      if(auto&&route(d)?.preview?.id!==r.preview.id) {
+        closeSheet()
+        fail('推荐设备已变化，草稿已保留。请再次发送并核对设备。')
+      }
       closeSheet();await send(d,r)
-    },paid?'确认并发送':'授权并发送')
+    },d.reviewer_id&&!paid?'授权并发送':'确认并发送')
 }
 async function send(d,r) {
   const body=payload(d,r)
+  let receipt
   $('#write').readOnly=true
   try {
     if(!current()) {
@@ -607,11 +728,15 @@ async function send(d,r) {
       view={page:'thread',id}
       drafts.set(draftId(),d); branches.set(project_id||'',true)
     }
-    await api('threads/'+view.id+'/send',body)
+    receipt=await api('threads/'+view.id+'/send',body)
     d.text='';d.reviewer_id='';delete d.signature;delete d.request
     moved=true
   } finally {
     await sync(true)
+  }
+  if(r.node_id==='auto') {
+    const actual=node(receipt.node_id||by(db.runs,receipt.id)?.node_id)
+    if(actual) toast('已交给 '+nodeTitle(actual)+' · '+channel(r.provider))
   }
 }
 
@@ -709,11 +834,16 @@ async function sync(force=false) {
     if(seq!==queryNumber) return false
     const retry=!!connectionError
     connectionError=''
-    const updated=!fresh.unchanged||db?.version!==fresh.version
+    const routeChanged=fresh.routing&&JSON.stringify(db?.routing)!==JSON.stringify(fresh.routing)
+    const joinChanged=fresh.join&&JSON.stringify(db?.join)!==JSON.stringify(fresh.join)
+    const updated=!fresh.unchanged||db?.version!==fresh.version||routeChanged||joinChanged
     if(fresh.unchanged) {
       db.version=fresh.version; db.update=fresh.update
+      if(fresh.routing) db.routing=fresh.routing
+      if(fresh.join) db.join=fresh.join
     } else db=fresh
     if(updated||retry) {
+      refreshPairing()
       if(current()) await loadThread()
       else render()
     }
@@ -745,6 +875,8 @@ async function act(button) {
     case 'create': return create()
     case 'search': return search()
     case 'pair': return pair()
+    case 'pairNow': return pair(true)
+    case 'generateCode': return generateCode()
     case 'quota': {
       const n=node(id)
       if(!online(n)||n.quota_pending) return
@@ -753,15 +885,20 @@ async function act(button) {
       finally {button.disabled=false}
       return
     }
-    case 'copycmd':
-      try {await navigator.clipboard.writeText($('#command').textContent);button.textContent='已复制'}
-      catch {fail('无法直接复制，请选中上方命令复制。')}
+    case 'copycode': case 'copycmd': {
+      const isCode=a==='copycode'
+      if(isCode) refreshPairing()
+      const value=$(isCode?'#pairCode':'#command')?.textContent
+      if(!value||isCode&&!pairing) return
+      try {await navigator.clipboard.writeText(value);button.textContent='已复制'}
+      catch {fail('无法直接复制，请手动选中'+(isCode?'配对码':'命令')+'复制。')}
       return
+    }
     case 'addBot': case 'editBot': return editBot(id)
     case 'addProject': case 'editProject': return editProject(id)
     case 'remember': return remember(id)
     case 'forget': return confirmAction('忘记这条记忆？','之后不再单独引用这条记忆。已发送的消息与答复仍会保留，最近 5 轮可能继续带入。要隔离旧内容，请新建对话。','忘记','memories/'+id+'/forget')
-    case 'revoke': return confirmAction('撤销'+node(id).name+'的接入？','该设备将无法领取新任务。排队中的工作会取消，运行中任务的结果可能无法确认。再次连接需要重新配对。','撤销接入','nodes/'+id+'/revoke')
+    case 'revoke': return confirmAction('撤销'+nodeTitle(node(id))+'的接入？','该设备将无法领取新任务。排队中的工作会取消，运行中任务的结果可能无法确认。再次连接需要重新配对。','撤销接入','nodes/'+id+'/revoke')
     case 'settings': return settings()
     case 'dropReviewer':draft().reviewer_id='';return render()
     case 'memoryToggle':draft().use_memory=!draft().use_memory;return render()
@@ -833,6 +970,7 @@ window.addEventListener('beforeunload',e=>{
   if(hasDraft()) { e.preventDefault(); e.returnValue=true }
 })
 document.addEventListener('visibilitychange',()=>{
+  if(!document.hidden) refreshPairing()
   if(!document.hidden) expireQuotas()
   if(!document.hidden&&Date.now()-lastSync>1500&&!busy) sync()
 })

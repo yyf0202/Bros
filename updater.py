@@ -373,7 +373,7 @@ def install(update, base: Path) -> Path:
 
 
 def _worker_base():
-    return Path.home() / ".bros" / "versions"
+    return Path(os.environ.get("BROS_WORKER_CACHE", Path.home() / ".bros" / "versions"))
 
 
 def _exec_worker(root, *, paired):

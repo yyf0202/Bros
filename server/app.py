@@ -18,7 +18,7 @@ from . import store as db
 from .releases import Releases
 
 
-def create_app(directory: Path, *, worker_only=False, updates=False):
+def create_app(directory: Path, *, worker_only=False, updates=False, join=None, lan=False):
     store = db.Store(Path(directory) / "bros.sqlite3")
     releases = Releases(store, updates)
 
@@ -54,6 +54,8 @@ def create_app(directory: Path, *, worker_only=False, updates=False):
         node_path = path.startswith("/api/worker/") or path == "/api/releases/notify"
         if not worker_only and not re.fullmatch(r"(127\.0\.0\.1|localhost|\[::1\])(:\d{1,5})?", host):
             return refuse()
+        if lan and (not path.startswith("/api/worker/") or origin or request.method != "POST"):
+            return refuse(404)
         if worker_only and not node_path:
             return refuse(404)
         if origin and origin != "http://" + host:
@@ -112,13 +114,25 @@ def create_app(directory: Path, *, worker_only=False, updates=False):
     def auth(c, request):
         return db.authenticate(c, request.headers.get("authorization", ""))
 
+    @app.post("/api/worker/check")
+    def check(request: Request):
+        # Validate saved credentials without claiming work or reporting a heartbeat.
+        token = request.headers.get("authorization", "")
+        db.require(token.startswith("Bearer "), "缺少节点凭证", 401)
+        with store.tx() as c:
+            row = c.execute(
+                "SELECT id FROM nodes WHERE credential=? AND revoked=0", (db.digest(token[7:]),)
+            ).fetchone()
+            db.require(row, "配对已失效", 401)
+            return {"ok": True, "node_id": row[0]}
+
     @app.post("/api/worker/poll")
     def poll(body: dto.Poll, request: Request):
         with store.tx() as c:
             n = auth(c, request)
-            if db.busy(c, n["id"]):
-                return {"job": None}
             job = db.claim(c, n, body)
+            if not job and db.busy(c, n["id"]):
+                return {"job": None}
             if not job and (ticket := db.claim_quota(c, n["id"])):
                 return dict(job=None, quota_ticket=ticket)
             v, _, info = releases.active
@@ -158,6 +172,7 @@ def create_app(directory: Path, *, worker_only=False, updates=False):
                 **result,
                 "version": v,
                 "server_version": updater.VERSION,
+                "join": join or {"mode": "loopback", "address": None, "command": None},
                 "update": dict(
                     available=updater.version_key(v) > updater.version_key(updater.VERSION),
                     version=v,

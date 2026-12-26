@@ -12,8 +12,8 @@ from pathlib import Path
 from . import VERSION
 from .providers import Providers
 from .runtime import Worker
-from .state import open_state, private_json, validate_auth, write_auth
-from .transport import Rejected, Server, Unavailable
+from .state import existing_auth, open_state, private_json, validate_auth, write_auth
+from .transport import Rejected, Server, Unavailable, report_node
 
 
 def parse_args(argv):
@@ -22,6 +22,7 @@ def parse_args(argv):
     parser.add_argument(
         "--server", default="http://127.0.0.1:48742", help="HTTPS origin or loopback HTTP"
     )
+    parser.add_argument("--ca-file", type=Path, help="Trusted PEM for this HTTPS server only")
     parser.add_argument(
         "--state",
         type=Path,
@@ -36,16 +37,36 @@ def parse_args(argv):
     parser.add_argument(
         "--auto-update", action="store_true", help="Check the trusted updater while idle"
     )
-    parser.add_argument(
-        "--check", action="store_true", help="Only check local CLI flags. No model calls"
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--pair-only",
+        action="store_true",
+        help="Pair or verify the existing pairing, then exit without polling",
     )
+    mode.add_argument("--check", action="store_true", help="Only check local CLI flags. No model calls")
     parser.add_argument("--once", action="store_true", help="Poll once, then exit")
     return parser.parse_args(argv)
+
+
+def check_pairing(server, auth):
+    server.token = auth["token"]
+    try:
+        reply = server.call("check", {})
+    except Rejected as exc:
+        if exc.status != 404:
+            raise
+        print("worker: pairing_check_unsupported", file=sys.stderr)
+        return
+    if reply.get("ok") is not True or reply.get("node_id") != auth["node_id"]:
+        raise ValueError("invalid_credentials")
 
 
 def pair(server, auth_path, args, providers):
     if auth_path.exists():
         auth = validate_auth(private_json(auth_path), server.url)
+        if args.pair_only:
+            check_pairing(server, auth)
+            return
     else:
         if not args.pair_stdin:
             raise ValueError("pair_stdin_required")
@@ -57,7 +78,8 @@ def pair(server, auth_path, args, providers):
             raise ValueError("invalid_pairing_code")
         if not 1 <= len(args.name.strip()) <= 64 or not args.name.isprintable():
             raise ValueError("invalid_name")
-        data = server.call(
+        data = report_node(
+            server,
             "pair",
             {
                 "code": code,
@@ -65,6 +87,7 @@ def pair(server, auth_path, args, providers):
                 "providers": list(providers.paths),
                 "version": VERSION,
             },
+            auto_update=args.auto_update,
         )
         auth = validate_auth(
             {"server": server.url, "node_id": data.get("node_id"), "token": data.get("token")},
@@ -74,10 +97,27 @@ def pair(server, auth_path, args, providers):
     server.token = auth["token"]
 
 
+def configure_file_limit():
+    # macOS launchd defaults to 256. Native CLIs may exhaust that while opening
+    # their project watchers and IPC sockets. Raise only this process's soft limit.
+    if sys.platform != "darwin" or os.getenv("BROS_MANAGED") != "1":
+        return
+    import resource
+
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    desired = 8192 if hard == resource.RLIM_INFINITY else min(8192, hard)
+    if soft != resource.RLIM_INFINITY and soft < desired:
+        try:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (desired, hard))
+        except (OSError, ValueError):
+            print("worker: low_file_limit", file=sys.stderr)
+
+
 def main(argv=None):
     os.umask(0o077)
+    configure_file_limit()
     argv = sys.argv[1:] if argv is None else argv
-    if "--auto-update" in argv:
+    if "--auto-update" in argv and "--pair-only" not in argv:
         try:
             from updater import resume_worker
 
@@ -86,7 +126,12 @@ def main(argv=None):
             print("worker: update_unavailable", file=sys.stderr)
     args = parse_args(argv)
     try:
-        server = Server(args.server)
+        server = Server(args.server, ca_file=args.ca_file)
+        if args.pair_only:
+            auth = existing_auth(args.state, server.url)
+            if auth is not None:
+                check_pairing(server, auth)
+                return 0
         requested = [name.strip() for name in args.providers.split(",")]
         providers = Providers.discover(requested, args.allow_model, args.api_config)
         print(f"Bros worker {VERSION} | adapters: {','.join(providers.paths) or 'none'}", flush=True)
@@ -104,6 +149,8 @@ def main(argv=None):
             signal.signal(sig, lambda *_: stop.set())
         with open_state(args.state) as (auth_path, journal):
             pair(server, auth_path, args, providers)
+            if args.pair_only:
+                return 0
             Worker(server, journal, providers, stop, auto_update=args.auto_update).serve(once=args.once)
         return 0
     except Rejected as err:
@@ -116,6 +163,7 @@ def main(argv=None):
         known = {
             "invalid_url",
             "tls_required",
+            "invalid_ca_file",
             "unsafe_permissions",
             "wrong_server",
             "invalid_credentials",

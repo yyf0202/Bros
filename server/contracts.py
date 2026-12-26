@@ -55,11 +55,14 @@ class Send(Body):
     use_memory: bool = False
     reviewer_id: Id | None = None
     allow_paid: bool = False
+    preview_node_id: Id | None = None
 
 
 class Poll(Body):
     providers: list[Provider] = Field(min_length=1, max_length=10)
     version: Version = "0.0.0"
+    auto_update: bool | None = None
+    managed: bool | None = None
 
 
 class Pair(Poll):

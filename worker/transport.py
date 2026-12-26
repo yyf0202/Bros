@@ -3,6 +3,7 @@
 import http.client
 import ipaddress
 import json
+import os
 import re
 import ssl
 from urllib.parse import urlsplit
@@ -40,14 +41,17 @@ def origin(url, *, with_path=False):
     return f"{u.scheme}://{host}" + (f":{u.port}" if u.port else "")
 
 
-def post(base, path, payload, token="", *, timeout=3, limit=1_048_576):
+def post(base, path, payload, token="", *, timeout=3, limit=1_048_576, tls_context=None):
     endpoint = urlsplit(base)
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
     if token:
         headers["Authorization"] = "Bearer " + token
     if endpoint.scheme == "https":
         conn = http.client.HTTPSConnection(
-            endpoint.hostname, endpoint.port, timeout=timeout, context=ssl.create_default_context()
+            endpoint.hostname,
+            endpoint.port,
+            timeout=timeout,
+            context=tls_context if tls_context is not None else ssl.create_default_context(),
         )
     else:
         conn = http.client.HTTPConnection(endpoint.hostname, endpoint.port, timeout=timeout)
@@ -73,14 +77,44 @@ def post(base, path, payload, token="", *, timeout=3, limit=1_048_576):
 
 
 class Server:
-    def __init__(self, url):
+    def __init__(self, url, *, ca_file=None):
         self.url = origin(url)
         self.token = ""
+        self._tls = None
+        if ca_file is not None:
+            if not self.url.startswith("https://"):
+                raise ValueError("tls_required")
+            try:
+                self._tls = ssl.create_default_context(cafile=os.path.expanduser(ca_file))
+            except (OSError, ValueError):
+                raise ValueError("invalid_ca_file") from None
 
     def call(self, action, data):
-        if action not in {"pair", "poll", "beat", "finish", "quota"}:
+        if action not in {"pair", "poll", "beat", "finish", "quota", "check"}:
             raise ValueError("bad_action")
-        return post(self.url, "/api/worker/" + action, data, "" if action == "pair" else self.token)
+        return post(
+            self.url,
+            "/api/worker/" + action,
+            data,
+            "" if action == "pair" else self.token,
+            tls_context=self._tls,
+        )
+
+
+def report_node(server, action, payload, *, auto_update):
+    """v0.1.0 rejects extra fields with 422 before pairing or claiming a job."""
+    if action not in {"pair", "poll"}:
+        raise ValueError("bad_action")
+    extended = dict(
+        payload, auto_update=bool(auto_update), managed=os.environ.get("BROS_MANAGED") == "1"
+    )
+    try:
+        return server.call(action, extended)
+    except Rejected as exc:
+        if exc.status != 422:
+            raise
+    # Never repeat an uncertain or successful operation, including a lost response.
+    return server.call(action, payload)
 
 
 # Isolated process for *explicitly configured* OpenAI-compatible Chat Completions.

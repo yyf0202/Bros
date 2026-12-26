@@ -61,6 +61,16 @@ def validate_auth(data, server):
     return data
 
 
+def existing_auth(folder, server):
+    """Read a complete, atomically published credential without claiming the daemon lock."""
+    folder = Path(folder).expanduser().absolute()
+    try:
+        _check(folder.lstat(), stat.S_ISDIR)
+        return validate_auth(private_json(folder / "auth.json"), server)
+    except FileNotFoundError:
+        return None
+
+
 class Journal:
     """Keep the run id once confirmed, drop all other data from a delivered report."""
 

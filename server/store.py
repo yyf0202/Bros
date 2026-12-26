@@ -13,9 +13,14 @@ from fastapi import HTTPException
 from .contracts import Send
 
 BUSY = "('queued','running','cancelling')"
-VISIBLE = "id,thread_id,bot_id,node_id,provider,model,status,kind,parent_id,reviewer_id,created_at,updated_at,error,use_memory"
+VISIBLE = (
+    "id,thread_id,bot_id,node_id,provider,model,status,kind,parent_id,reviewer_id,"
+    "created_at,updated_at,error,use_memory"
+)
 LEASE_SECONDS = 24
 QUEUE_SECONDS = 900
+AUTO_PROVIDERS = ("codex", "agy", "kimi")
+QUOTA_SECONDS = 300
 
 
 def require(ok, message, code=409):
@@ -61,15 +66,46 @@ def change(c, rid, status, note, error=""):
     event(c, rid, status, note)
 
 
+def sweep_quota(c, now):
+    # A new ticket must not erase an existing 0% or extend the life of its reading.
+    for q in rows(c, "SELECT node_id,requested,ticket,snapshot FROM node_quota"):
+        ticket = q["ticket"] if q["requested"] > now - 60 else None
+        snapshot = q["snapshot"]
+        if snapshot:
+            data = json.loads(snapshot)
+            if min(data["at"], q["requested"]) <= now - QUOTA_SECONDS:
+                snapshot = None
+            else:
+                # Make a window reset visible to clients polling by revision.
+                changed = False
+                for windows in data["providers"].values():
+                    for w in windows:
+                        if (
+                            w.get("reset") is not None
+                            and w["reset"] <= now
+                            and w["remaining"] is not None
+                        ):
+                            w["remaining"] = None
+                            changed = True
+                if changed:
+                    snapshot = json.dumps(data)
+        if (ticket, snapshot) == (q["ticket"], q["snapshot"]):
+            continue
+        if ticket or snapshot:
+            c.execute(
+                "UPDATE node_quota SET ticket=?,snapshot=? WHERE node_id=?",
+                (ticket, snapshot, q["node_id"]),
+            )
+        else:
+            c.execute("DELETE FROM node_quota WHERE node_id=?", (q["node_id"],))
+        bump(c)
+
+
 def sweep(c):
     now = time.time()
     if c.execute("UPDATE nodes SET online=0 WHERE online=1 AND last_seen<?", (now - 30,)).rowcount:
         bump(c)
-    if c.execute(
-        "DELETE FROM node_quota WHERE (ticket IS NOT NULL AND requested<?) OR requested<?",
-        (now - 60, now - 300),
-    ).rowcount:
-        bump(c)
+    sweep_quota(c, now)
     for row in rows(
         c, "SELECT id FROM runs WHERE status IN ('running','cancelling') AND deadline<?", (now,)
     ):
@@ -93,6 +129,18 @@ class Store:
         self.path.touch(mode=0o600, exist_ok=True)
         with self.tx(False) as c:
             c.executescript(Path(__file__).with_name("schema.sql").read_text())
+            # executescript commits before running the schema. Lock the schema check
+            # and upgrade together when owner and worker ingress start concurrently.
+            c.execute("BEGIN IMMEDIATE")
+            for table, additions in (
+                ("nodes", {"auto_update": "INTEGER", "managed": "INTEGER", "pairing_id": "TEXT"}),
+                ("codes", {"pairing_id": "TEXT"}),
+            ):
+                columns = {r["name"] for r in c.execute(f"PRAGMA table_info({table})")}
+                for name, sql_type in additions.items():
+                    if name not in columns:
+                        c.execute(f"ALTER TABLE {table} ADD COLUMN {name} {sql_type}")
+                        bump(c)
 
     @contextmanager
     def tx(self, expire=True):
@@ -112,6 +160,54 @@ class Store:
             c.close()
 
 
+def _remaining(snapshot, provider, now):
+    """Never infer full availability from a reset or an unreadable window."""
+    if not snapshot or snapshot["at"] + QUOTA_SECONDS <= now:
+        return None
+    windows = snapshot["providers"].get(provider, [])
+    # The worker picks its local default model. With no reliable family mapping,
+    # treat any current exhausted window as blocking this provider on this node.
+    amounts = [w["remaining"] if w.get("reset") is None or w["reset"] > now else None for w in windows]
+    if 0 in amounts:
+        return 0
+    return min(amounts) if amounts and None not in amounts else None
+
+
+def routing(c):
+    """Preview the same choices made under the send transaction's write lock."""
+    now = time.time()
+    candidates = {p: [] for p in AUTO_PROVIDERS}
+    depleted = set()
+    nodes = c.execute(
+        f"""SELECT n.id,n.providers,q.snapshot,
+            (SELECT COUNT(*) FROM runs r WHERE r.node_id=n.id AND r.status IN {BUSY}) AS load
+            FROM nodes n LEFT JOIN node_quota q ON q.node_id=n.id
+            WHERE n.online=1 AND n.revoked=0 AND n.last_seen>=? ORDER BY n.rowid""",
+        (now - 30,),
+    )
+    for n in nodes:
+        snapshot = json.loads(n["snapshot"]) if n["snapshot"] else None
+        for provider in set(json.loads(n["providers"])).intersection(AUTO_PROVIDERS):
+            remaining = _remaining(snapshot, provider, now)
+            if remaining == 0:
+                depleted.add(provider)
+                continue
+            # Shortest queue first, then best known minimum across current windows.
+            # Keep the pairing order for ties so heartbeat timing never moves a job.
+            candidates[provider].append((n["load"], remaining, n["id"]))
+    result = {}
+    for provider, options in candidates.items():
+        if not options:
+            reason = "在线设备的额度已用尽" if provider in depleted else "没有支持该通道的在线设备"
+            result[provider] = dict(node_id=None, reason=reason)
+            continue
+        load, remaining, nid = min(options, key=lambda item: (item[0], -(item[1] or 0)))
+        queue = f"前方 {load} 个任务" if load else "空闲"
+        quota = "额度未知" if remaining is None else f"窗口最低剩余 {remaining:g}%"
+        result[provider] = dict(node_id=nid, reason=f"{queue} · {quota}")
+    return result
+
+
 def state(c, since):
     rev = c.execute("SELECT revision FROM meta").fetchone()[0]
     if since == rev:
@@ -121,20 +217,25 @@ def state(c, since):
         p["team"] = json.loads(p["team"])
     out["threads"] = rows(c, "SELECT * FROM threads ORDER BY updated_at DESC")
     out["nodes"] = rows(
-        c, "SELECT id,name,providers,last_seen,online,revoked,version FROM nodes ORDER BY rowid"
+        c,
+        """SELECT id,name,providers,last_seen,online,revoked,version,auto_update,managed,pairing_id
+              FROM nodes ORDER BY rowid""",
     )
     quotas = {q["node_id"]: q for q in rows(c, "SELECT * FROM node_quota")}
     for n in out["nodes"]:
         q = quotas.get(n["id"], {})
         n["quota_pending"] = bool(q.get("ticket"))
         n["quota"] = json.loads(q["snapshot"]) if q.get("snapshot") else None
+        for key in ("auto_update", "managed"):
+            if n[key] is not None:
+                n[key] = bool(n[key])
         n.update(
             online=bool(n["online"]), revoked=bool(n["revoked"]), providers=json.loads(n["providers"])
         )
     out["runs"] = rows(c, f"SELECT {VISIBLE} FROM runs ORDER BY created_at DESC")
     for r in out["runs"]:
         r["use_memory"] = bool(r["use_memory"])
-    return dict(revision=rev, **out)
+    return dict(revision=rev, routing=routing(c), **out)
 
 
 def member(c, pid, bid):
@@ -261,20 +362,37 @@ def put_run(
 
 
 def send(c, tid, s: Send):
-    fp = digest(tid + "\n" + s.model_dump_json())
+    # A changing preview must never cause another inference after a lost response.
+    # Exclusion also preserves the exact 0.1.0 request digest for fixed routes.
+    fp = digest(tid + "\n" + s.model_dump_json(exclude={"preview_node_id"}))
     existing = c.execute(
-        "SELECT id,request_digest FROM runs WHERE request_id=?", (s.request_id,)
+        "SELECT id,request_digest,node_id FROM runs WHERE request_id=?", (s.request_id,)
     ).fetchone()
     if existing:
         require(existing[1] == fp, "请求编号已用于其他内容")
-        return {"id": existing[0]}
+        return (
+            {"id": existing[0], "node_id": existing[2]} if s.node_id == "auto" else {"id": existing[0]}
+        )
     t = get(c, "threads", tid)
     require(s.text.strip(), "请先写下任务", 422)
     member(c, t["project_id"], s.bot_id)
     if s.reviewer_id:
         require(s.reviewer_id != s.bot_id, "请选择另一位复核伙伴", 422)
         member(c, t["project_id"], s.reviewer_id)
-    n = get(c, "nodes", s.node_id)
+    nid = s.node_id
+    if nid == "auto":
+        require(s.provider in AUTO_PROVIDERS, "自动选设备仅支持 Codex、Antigravity 和 Kimi", 422)
+        require(not s.model, "指定模型时请手动选择设备", 422)
+        choice = routing(c)[s.provider]
+        nid = choice["node_id"]
+        require(nid, choice["reason"])
+        require(
+            s.preview_node_id is None or s.preview_node_id == nid,
+            "推荐设备已变化，请确认新的接收设备后再发送",
+        )
+    else:
+        require(s.preview_node_id is None, "指定设备时无需传入自动推荐", 422)
+    n = get(c, "nodes", nid)
     require(n["online"] and not n["revoked"], "所选节点离线或已撤销")
     require(s.provider in json.loads(n["providers"]), "此节点不支持所选通道")
     require(s.provider != "api" or s.allow_paid, "付费通道需单独确认", 403)
@@ -286,7 +404,7 @@ def send(c, tid, s: Send):
         c,
         tid,
         s.bot_id,
-        s.node_id,
+        nid,
         s.provider,
         s.model,
         s.use_memory,
@@ -294,12 +412,16 @@ def send(c, tid, s: Send):
         req=s.request_id,
         fingerprint=fp,
     )
+    if s.node_id == "auto":
+        event(
+            c, rid, "routed", f"自动选择 {n['name']} ({nid[-6:]}) · {s.provider} · {choice['reason']}。"
+        )
     c.execute("UPDATE threads SET bot_id=? WHERE id=?", (s.bot_id, tid))
     c.execute(
         "INSERT INTO messages(thread_id,run_id,role,bot_id,text,created_at) VALUES(?,?,'user',?,?,?)",
         (tid, rid, s.bot_id, s.text, time.time()),
     )
-    return {"id": rid}
+    return {"id": rid, "node_id": nid} if s.node_id == "auto" else {"id": rid}
 
 
 def cancel(c, rid):
@@ -330,25 +452,40 @@ def revoke(c, nid):
 
 def new_code(c):
     code = secrets.token_urlsafe(18)
+    pairing_id = uid()
     end = time.time() + 300
     c.execute("DELETE FROM codes WHERE expires_at<=?", (time.time(),))
-    c.execute("INSERT INTO codes VALUES(?,?)", (digest(code), end))
-    return dict(code=code, expires_at=end)
+    c.execute(
+        "INSERT INTO codes(digest,expires_at,pairing_id) VALUES(?,?,?)",
+        (digest(code), end, pairing_id),
+    )
+    return dict(code=code, expires_at=end, pairing_id=pairing_id)
 
 
 def pair(c, p):
-    require(
-        c.execute(
-            "DELETE FROM codes WHERE digest=? AND expires_at>?", (digest(p.code.strip()), time.time())
-        ).rowcount,
-        "配对码失效",
-        401,
-    )
+    key = digest(p.code.strip())
+    pairing = c.execute(
+        "SELECT pairing_id FROM codes WHERE digest=? AND expires_at>?", (key, time.time())
+    ).fetchone()
+    require(pairing, "配对码失效", 401)
+    c.execute("DELETE FROM codes WHERE digest=?", (key,))
     node = uid()
     token = secrets.token_urlsafe(32)
     c.execute(
-        "INSERT INTO nodes(id,name,credential,providers,last_seen,online,version) VALUES(?,?,?,?,?,1,?)",
-        (node, p.name, digest(token), json.dumps(p.providers), time.time(), p.version),
+        """INSERT INTO nodes(id,name,credential,providers,last_seen,online,
+                             version,auto_update,managed,pairing_id)
+           VALUES(?,?,?,?,?,1,?,?,?,?)""",
+        (
+            node,
+            p.name,
+            digest(token),
+            json.dumps(p.providers),
+            time.time(),
+            p.version,
+            p.auto_update,
+            p.managed,
+            pairing["pairing_id"],
+        ),
     )
     bump(c)
     return dict(node_id=node, token=token)
@@ -375,11 +512,24 @@ def busy(c, nid):
     )
 
 
+def _exhausted_after_routing(c, r):
+    # A quota lookup may still be in flight when the user sends. Keep manual
+    # overrides, and never redirect the answer or its review to a different host.
+    snapshot = c.execute(
+        """SELECT snapshot FROM node_quota WHERE node_id=? AND snapshot IS NOT NULL
+           AND EXISTS(SELECT 1 FROM events WHERE run_id=? AND kind='routed')""",
+        (r["node_id"], r["parent_id"] or r["id"]),
+    ).fetchone()
+    return snapshot is not None and _remaining(json.loads(snapshot[0]), r["provider"], time.time()) == 0
+
+
 def claim(c, node, p):
     nid = node["id"]
-    caps = json.dumps(p.providers)
-    if node["providers"] != caps or node["version"] != p.version:
-        c.execute("UPDATE nodes SET providers=?,version=? WHERE id=?", (caps, p.version, nid))
+    caps = (json.dumps(p.providers), p.version, p.auto_update, p.managed)
+    if caps != (node["providers"], node["version"], node["auto_update"], node["managed"]):
+        c.execute(
+            "UPDATE nodes SET providers=?,version=?,auto_update=?,managed=? WHERE id=?", (*caps, nid)
+        )
         bump(c)
     if busy(c, nid):
         return None
@@ -393,6 +543,9 @@ def claim(c, node, p):
         rid = r["id"]
         if r["provider"] not in p.providers:
             change(c, rid, "failed", "执行通道已不可用，未切换账号。", "provider_unavailable")
+            continue
+        if _exhausted_after_routing(c, r):
+            change(c, rid, "failed", "设备上报额度已用尽，未执行，也未改派。", "rate_limit")
             continue
         text, count = prompt(c, r)
         lease = secrets.token_urlsafe(24)
@@ -485,7 +638,8 @@ def finish(c, node, f):
         )
     else:
         c.execute(
-            "INSERT INTO messages(thread_id,run_id,role,bot_id,text,created_at) VALUES(?,?,'assistant',?,?,?)",
+            """INSERT INTO messages(thread_id,run_id,role,bot_id,text,created_at)
+               VALUES(?,?,'assistant',?,?,?)""",
             (r["thread_id"], rid, r["bot_id"], f.output, time.time()),
         )
         change(c, rid, "succeeded", "已核对原请求并收回结果。" if late else "已收到完整答复。")
@@ -519,7 +673,10 @@ def request_quota(c, nid):
         429,
     )
     c.execute(
-        "INSERT OR REPLACE INTO node_quota(node_id,requested,ticket) VALUES(?,?,?)", (nid, now, uid())
+        """INSERT INTO node_quota(node_id,requested,ticket) VALUES(?,?,?)
+           ON CONFLICT(node_id) DO UPDATE SET
+               requested=excluded.requested,ticket=excluded.ticket,claimed=0""",
+        (nid, now, uid()),
     )
     bump(c)
     return dict(ok=True)

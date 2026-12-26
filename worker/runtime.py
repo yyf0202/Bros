@@ -1,5 +1,6 @@
 """One job at a time. Lost contact stops work. Only result delivery is retried."""
 
+import json
 import os
 import random
 import re
@@ -13,7 +14,7 @@ from pathlib import Path
 
 from . import VERSION
 from .providers import AdapterError, decode_output, environment, local_reply
-from .transport import Rejected, Unavailable
+from .transport import Rejected, Unavailable, report_node
 
 HEARTBEAT = 4
 OFFLINE_LIMIT = 14
@@ -184,6 +185,7 @@ class Worker:
         self.server, self.journal, self.providers = server, journal, providers
         self.stop, self.auto_update = stop, auto_update
         self.next_update = 0
+        self.last_report = None
 
     def deliver(self):
         while report := self.journal.pending():
@@ -244,13 +246,40 @@ class Worker:
         except Exception:
             print("worker: update_unavailable", flush=True)
 
+    def health(self, state):
+        target = os.environ.get("BROS_READY_FILE")
+        if not target or os.environ.get("BROS_MANAGED") != "1":
+            return
+        now = time.monotonic()
+        if self.last_report and self.last_report[0] == state and now - self.last_report[1] < 12:
+            return
+        try:
+            status = dict(
+                pid=os.getpid(),
+                version=VERSION,
+                providers=list(self.providers.paths),
+                state=state,
+                at=time.time(),
+                auto_update=self.auto_update,
+            )
+            with tempfile.NamedTemporaryFile(dir=Path(target).parent, delete=False) as fh:
+                fh.write(json.dumps(status).encode())
+            os.replace(fh.name, target)
+            self.last_report = (state, now)
+        except OSError:
+            pass  # Never lose a lease because local status reporting failed.
+
     def poll(self):
         self.deliver()
-        response = self.server.call(
-            "poll", {"providers": list(self.providers.paths), "version": VERSION}
+        response = report_node(
+            self.server,
+            "poll",
+            {"providers": list(self.providers.paths), "version": VERSION},
+            auto_update=self.auto_update,
         )
         if "job" not in response:
             raise Unavailable
+        self.health("idle" if response["job"] is None else "busy")
         if response["job"] is None:
             if response.get("quota_ticket"):
                 from .quota import read_quota
@@ -279,6 +308,7 @@ class Worker:
                 if not busy:
                     self.stop.wait(random.uniform(2, 4))
             except Unavailable:
+                self.health("offline")
                 if once:
                     raise
                 if delay == 2:

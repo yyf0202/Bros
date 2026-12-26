@@ -151,3 +151,177 @@ test('首页、项目树与历史轨迹能呈现 10 个并行话题',()=>{
     assert.doesNotMatch(run(render),/undefined/)
   }
 })
+
+function routedFixture() {
+  const env=fixture()
+  env.run(`db.nodes.push({id:'d',name:'书房 <Mac>',online:true,providers:['codex','agy','kimi']})
+    db.routing={
+      codex:{node_id:'a',reason:'设备空闲'},agy:{node_id:'d',reason:'有可用额度'},
+      kimi:{node_id:null,reason:'设备都在忙'},api:{node_id:'a'},local:{node_id:'b'},gemini:{node_id:'d'}
+    }
+    sync=async()=>true`)
+  return env
+}
+
+test('自动选机只提供三种订阅通道，保留默认和原先指定的设备',()=>{
+  const {run}=routedFixture()
+  assert.equal(run('draft().route'),'b/local')
+  assert.equal(run('automaticRoutes().map(r=>r.provider).join()'),'codex,agy,kimi')
+  const choices=run('routeOptions(draft())')
+  assert.match(choices,/value="b\/local" selected/)
+  assert.match(choices,/value="auto\/codex"/)
+  assert.doesNotMatch(choices,/auto\/(local|api|gemini)/)
+  assert.match(run("describeRoute(route({route:'auto/agy'}))"),/任一支持 Antigravity 的可信设备/)
+  run(`db.threads=[{id:'t',bot_id:'he'}]
+    db.runs=[{thread_id:'t',node_id:'d',provider:'codex',kind:'answer',model:'example'}]
+    view={page:'thread',id:'t'}`)
+  assert.equal(run('draft().route'),'d/codex')
+  assert.equal(run('draft().model'),'example')
+})
+
+test('需主动确认设备，自动选机固定通道、使用默认模型，可同时授权一次复核',async()=>{
+  const {run,requests,sheet}=routedFixture()
+  await run(`Object.assign(draft(),{text:'问题',route:'auto/agy',reviewer_id:'he',model:'old',use_memory:true});startSend()`)
+  assert.equal(requests.length,0)
+  assert.match(sheet.innerHTML,/本次发往 书房 &lt;Mac&gt;/)
+  assert.match(sheet.innerHTML,/复核一次/)
+  assert.match(sheet.innerHTML,/适用的记忆/)
+  assert.doesNotMatch(sheet.innerHTML,/allow_paid/)
+  await run('dialogTask({})')
+  const body=JSON.parse(requests[1].body)
+  assert.equal(body.node_id,'auto')
+  assert.equal(body.preview_node_id,'d')
+  assert.equal(body.provider,'agy')
+  assert.equal(body.model,'')
+  assert.equal(body.reviewer_id,'he')
+  assert.equal(body.allow_paid,undefined)
+})
+
+test('设备忙、通道不符或确认时推荐变化均不触发备用发送',async()=>{
+  const {run,requests}=routedFixture()
+  await assert.rejects(run(`Object.assign(draft(),{text:'问题',route:'auto/kimi'});startSend()`),/设备都在忙/)
+  await run("draft().route='auto/codex';startSend()")
+  await assert.rejects(run("db.routing.codex.node_id='d';dialogTask({})"),/重新|再次/)
+  assert.equal(run("db.routing.codex.node_id='b';route(draft()).preview"),null)
+  assert.equal(run('draft().text'),'问题')
+  assert.equal(requests.length,0)
+})
+
+test('自动发送回执丢失时更换推荐也沿用原请求号，切换固定通道才算新请求',async()=>{
+  const {run,requests}=routedFixture()
+  await run(`Object.assign(draft(),{text:'问题',route:'auto/codex'})
+    const ok=fetch;fetch=async(url,opts)=>{
+      const result=await ok(url,opts)
+      if(url.endsWith('/send')) throw Error()
+      return result
+    }
+    startSend()`)
+  await assert.rejects(run('dialogTask({})'),/回执/)
+  await run("db.routing.codex.node_id='d';fetch=ok;startSend()")
+  await run("dialogTask({})")
+  const first=JSON.parse(requests[1].body), second=JSON.parse(requests[2].body)
+  assert.equal(first.preview_node_id,'a')
+  assert.equal(second.preview_node_id,'d')
+  assert.equal(first.request_id,second.request_id)
+  run("draft().text='问题';draft().route='auto/agy'")
+  assert.notEqual(run('payload(draft(),route(draft())).request_id'),first.request_id)
+})
+
+
+test('同名设备在手选、自动推荐和发送确认里显示相同的编号末六位',async()=>{
+  const {run,sheet}=routedFixture()
+  run(`db.nodes[0].name='书房 <Mac>';db.nodes[4].id='123456789abcdef'
+    db.routing.agy.node_id='123456789abcdef'
+    Object.assign(draft(),{text:'问题',route:'auto/agy'})`)
+  assert.match(run('routeOptions(draft())'),/书房 &lt;Mac&gt; · abcdef/)
+  assert.match(run('composer()'),/书房 &lt;Mac&gt; · abcdef/)
+  await run('startSend()')
+  assert.match(sheet.innerHTML,/本次发往 书房 &lt;Mac&gt; · abcdef/)
+})
+
+function pairingFixture() {
+  const env=fixture()
+  env.run(`db.join={mode:'lan',command:'git clone example && ./bros join --fingerprint example',address:'example'}
+    let mockNow=1000000, mockTick=null, issued=0
+    Date.now=()=>mockNow
+    const setInterval=fn=>{mockTick=fn;return 1}
+    const clearInterval=()=>{mockTick=null}
+    const fetchRecord=fetch
+    fetch=async(url,opts)=>{
+      await fetchRecord(url,opts)
+      issued++
+      return {ok:true,json:async()=>({code:'OFFLINE-CODE-'+issued,pairing_id:'match-'+issued,expires_at:mockNow/1000+300})}
+    }`)
+  return env
+}
+
+test('新 Mac 安装命令与一次性码分开，只在点击后生成，过期即移除且可重取',async()=>{
+  const {run,requests,sheet}=pairingFixture()
+  await run('pair()')
+  assert.match(sheet.innerHTML,/git clone example &amp;&amp; \.\/bros join/)
+  assert.match(sheet.innerHTML,/Git 和 uv/)
+  assert.equal(requests.length,0)
+  await run("act({dataset:{act:'generateCode'}})")
+  assert.equal(requests[0].url,'/api/nodes/pair')
+  assert.equal(requests[0].body,'{}')
+  assert.doesNotMatch(sheet.innerHTML,/OFFLINE-CODE/)
+  assert.match(run("$('#pairStep').innerHTML"),/OFFLINE-CODE-1/)
+  assert.equal(run("$('#remaining').textContent"),'剩余 5:00')
+  run('mockNow+=300000;mockTick()')
+  assert.doesNotMatch(run("$('#pairStep').innerHTML"),/OFFLINE-CODE/)
+  assert.match(run("$('#pairStep').innerHTML"),/重新生成/)
+  await run('generateCode()')
+  assert.match(run("$('#pairStep').innerHTML"),/OFFLINE-CODE-2/)
+  run('closeSheet()')
+  assert.equal(run('mockTick'),null)
+  assert.equal(run('pairing'),null)
+})
+
+test('设备接入仅凭服务端 pairing_id 精确匹配，后台与更新状态保留未知',async()=>{
+  const {run,sheet}=pairingFixture()
+  await run("act({dataset:{act:'pairNow'}})")
+  run(`db.nodes.push({id:'new',name:'新设备',providers:['codex'],online:true,pairing_id:'other'})
+    refreshPairing()`)
+  assert.doesNotMatch(sheet.innerHTML,/设备已接入/)
+  assert.match(run("nodeService(node('new'))"),/后台状态未知 · 自动更新状态未知/)
+  run(`Object.assign(node('new'),{pairing_id:'match-1',managed:true,auto_update:false})
+    refreshPairing()`)
+  assert.match(sheet.innerHTML,/设备已接入/)
+  assert.match(sheet.innerHTML,/登录后常驻 · 自动更新已关闭/)
+  assert.equal(run('mockTick'),null)
+  assert.equal(run('pairing'),null)
+})
+
+test('本地与旧版服务端接入不展示局域网命令，兼容原有一键取码',async()=>{
+  const {run,sheet,requests}=pairingFixture()
+  run("db.join={mode:'loopback',command:null,address:null};pair()")
+  assert.match(sheet.innerHTML,/SSH/)
+  assert.doesNotMatch(sheet.innerHTML,/git clone/)
+  assert.equal(requests.length,0)
+  await run('delete db.join;pair()')
+  assert.match(sheet.innerHTML,/--pair-stdin/)
+  assert.doesNotMatch(sheet.innerHTML,/OFFLINE-CODE/)
+  assert.equal(requests.length,1)
+})
+
+test('SSH 自动接入使用服务端提供的命令，等待终端提示再生成配对码',async()=>{
+  const {run,sheet,requests}=pairingFixture()
+  run(`db.join={mode:'ssh',address:'user@mac.local',command:'git clone example && example-install --ssh <target>'}`)
+  assert.match(run('nodes()'),/SSH 自动接入/)
+  assert.match(run('nodes()'),/自动维护隧道/)
+  assert.match(run('db.nodes=[];onboarding()'),/接入新 Mac/)
+  await run('pair()')
+  assert.match(sheet.innerHTML,/Git 和 uv/)
+  assert.match(sheet.innerHTML,/同一局域网/)
+  assert.match(sheet.innerHTML,/SSH 密钥登录此主机/)
+  assert.match(sheet.innerHTML,/无需手动转发/)
+  assert.match(sheet.innerHTML,/连接到 user@mac\.local/)
+  assert.match(sheet.innerHTML,/git clone example &amp;&amp; example-install --ssh &lt;target&gt;/)
+  assert.match(sheet.innerHTML,/等终端提示后再粘贴配对码/)
+  assert.doesNotMatch(sheet.innerHTML,/--pair-stdin|--fingerprint|OFFLINE-CODE/)
+  assert.equal(requests.length,0)
+  await run("act({dataset:{act:'generateCode'}})")
+  assert.equal(requests.length,1)
+  assert.match(run("$('#pairStep').innerHTML"),/OFFLINE-CODE-1/)
+  assert.doesNotMatch(sheet.innerHTML,/OFFLINE-CODE/)
+})

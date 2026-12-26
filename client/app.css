@@ -209,7 +209,8 @@ ol {padding-left:20px}
 ol li+li {margin-top:8px}
 pre,code {font:13px/1.65 ui-monospace,"SFMono-Regular",Menlo,Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere}
 pre {padding:10px 13px;border-radius:8px;background:var(--rail);user-select:all}
-.code {font-size:21px;letter-spacing:.055em;font-weight:550}
+.code {font-size:clamp(13px,4vw,21px);letter-spacing:.055em;font-weight:550;text-align:center}
+#command {min-width:0;font-size:12px}
 dialog {padding:0;border:0;color:inherit;width:min(454px,calc(100% - 26px));max-width:none;border-radius:17px;
   box-shadow:0 18px 90px #11141c28;max-height:min(780px,91dvh);overscroll-behavior:contain;overflow:auto}
 dialog::backdrop {background:#14182044}
