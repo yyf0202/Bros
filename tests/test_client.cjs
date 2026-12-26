@@ -1,0 +1,153 @@
+
+'use strict'
+// Run with node --test tests/test_client.cjs. No HTTP requests or package install.
+const {test}=require('node:test')
+const assert=require('node:assert/strict')
+const {readFileSync}=require('node:fs')
+const {join}=require('node:path')
+const {randomUUID}=require('node:crypto')
+const vm=require('node:vm')
+const app=readFileSync(join(__dirname,'../client/app.js'),'utf8').split('// Browser startup')[0]
+
+function fixture() {
+  const requests=[], sheet={
+    open:false,innerHTML:'',querySelector(){return null},
+    showModal(){this.open=true},close(){this.open=false}
+  }
+  const el={value:'',readOnly:false}
+  const document={querySelector:s=>s==='#sheet'?sheet:el}
+  const env=vm.createContext({
+    document,crypto:{randomUUID},AbortSignal,
+    fetch:async(url,opts)=>{
+      requests.push({url,...opts})
+      return {ok:true,json:async()=>({id:'x'})}
+    }
+  })
+  const run=source=>vm.runInContext(source,env)
+  run(app)
+  run(`db={
+    revision:1, runs:[],threads:[],memories:[],
+    nodes:[{id:'a',name:'电脑',online:true,providers:['codex','api']},
+      {id:'b',name:'工作机',online:true,providers:['local']},
+      {id:'off',online:false,providers:['local']},{id:'gone',revoked:true,online:true,providers:['codex']}],
+    bots:[{id:'he',name:'阿禾',role:'统筹'},{id:'lan',name:'阿岚',role:'创意'},{id:'zhou',name:'老周',role:'复核'}],
+    projects:[{id:'p',name:'项目',team:['lan','he']}]
+  };view={page:'new',project_id:'p',bot_id:'lan'}`)
+  return {run,requests,sheet}
+}
+
+test('默认离线通道，排除离线和撤销设备，不自动选付费 API',()=>{
+  const {run}=fixture()
+  assert.equal(run('draft().route'),'b/local')
+  assert.equal(run('routes().length'),3)
+  assert.equal(run('allowed(context()).join()'),'lan,he')
+  assert.equal(run('allowed(null).length'),3)
+  run("drafts.clear();db.nodes=db.nodes.slice(0,1);db.nodes[0].providers=['api']")
+  assert.equal(run('draft().route'),'')
+})
+
+test('同话题同内容重试使用原请求编号，修改选项后换编号',()=>{
+  const {run}=fixture()
+  const first=run("draft().text=' 问题 ';payload(draft(),route(draft()))")
+  assert.equal(first.text,'问题')
+  assert.equal(first.allow_paid,undefined)
+  assert.equal(first.use_memory,false)
+  assert.equal(run('payload(draft(),route(draft())).request_id'),first.request_id)
+  assert.notEqual(run('draft().use_memory=true;payload(draft(),route(draft())).request_id'),first.request_id)
+  run("view={page:'new',project_id:null,bot_id:'lan'}")
+  assert.equal(run('draft().text'),'')
+})
+
+test('付费和单次复核必须确认，提交仅对当前问题生效',async()=>{
+  const {run,sheet,requests}=fixture()
+  await run(`Object.assign(draft(),{text:'问题',route:'a/api',reviewer_id:'he'})
+    sync=async()=>true;startSend()`)
+  assert.equal(requests.length,0)
+  assert.match(sheet.innerHTML,/allow_paid/)
+  assert.match(sheet.innerHTML,/复核一次/)
+  await assert.rejects(run('dialogTask({has:()=>false})'),/确认付费/)
+  assert.equal(requests.length,0)
+  await run("dialogTask({has:key=>key==='allow_paid'})")
+  assert.equal(requests.length,2)
+  assert.equal(requests[0].url,'/api/threads')
+  assert.equal(requests[1].url,'/api/threads/x/send')
+  assert.equal(requests[1].headers['X-Bros'],'1')
+  const body=JSON.parse(requests[1].body)
+  assert.equal(body.allow_paid,true)
+  assert.equal(body.reviewer_id,'he')
+  assert.equal(run('draft().reviewer_id'),'')
+  assert.equal(run('draft().text'),'')
+  assert.equal(run('drafts.size'),1)
+})
+
+test('创建话题成功但发送超时可继续重试，不重复创建话题',async()=>{
+  const {run,requests}=fixture()
+  await assert.rejects(run(`draft().text='标题';sync=async()=>true
+    const okFetch=fetch;fetch=async(url,opts)=>{
+      const result=await okFetch(url,opts)
+      if(url.endsWith('/send')) throw Error()
+      return result
+    };startSend()`),/回执/)
+  assert.equal(run('draft().text'),'标题')
+  await run('fetch=okFetch;startSend()')
+  assert.equal(requests.length,3)
+  assert.equal(requests[1].body,requests[2].body)
+})
+
+test('查询额度只由手动操作触发，缺失不显示为零，重置或五分钟后一律隐藏数字',async()=>{
+  const {run,requests}=fixture()
+  run(`const device=db.nodes[0]
+    device.providers.push('agy')
+    device.quota={at:1000,providers:{codex:[
+      {label:'短时',remaining:41,reset:1020},{label:'每周',remaining:0,reset:null},
+      {label:'空值',remaining:null,reset:null}]}}
+  `)
+  const html=run('quotaPanel(device,1001)')
+  assert.match(html,/剩余 41%/)
+  assert.match(html,/剩余 0%/)
+  assert.match(html,/空值　<b>暂无数据/)
+  assert.match(html,/Antigravity · 暂无数据/)
+  assert.doesNotMatch(run('quotaPanel(device,1020)'),/41%/)
+  assert.doesNotMatch(run('quotaPanel(device,1300)'),/%/)
+  assert.match(run('quotaPanel(device,1300)'),/已过期/)
+  assert.equal(requests.length,0)
+  await run("sync=async()=>true;act({dataset:{act:'quota:a'}})")
+  assert.equal(requests[0].url,'/api/nodes/a/quota')
+  run('device.quota_pending=true')
+  assert.match(run('quotaPanel(device,1200)'),/disabled/)
+  await run("act({dataset:{act:'quota:a'}})")
+  assert.equal(requests.length,1)
+})
+
+test('数据内容仅作文本显示，版本切换等待草稿和活动任务',()=>{
+  const {run}=fixture()
+  assert.doesNotMatch(run("message({role:'assistant',bot_id:'lan',text:'<img src=x>'})"),/<img/)
+  assert.doesNotMatch(run("db.bots[0].role='<b>注入</b>';bots()"),/<b>注入/)
+  assert.equal(run('reloadSafe()'),true)
+  assert.equal(run("draft().text='草稿';reloadSafe()"),false)
+  assert.equal(run("draft().text='';db.runs=[{status:'running'}];reloadSafe()"),false)
+  assert.equal(run("db.runs[0].status='cancelled';reloadSafe()"),true)
+})
+
+
+test('首页、项目树与历史轨迹能呈现 10 个并行话题',()=>{
+  const {run}=fixture()
+  run(`db.threads=Array.from({length:10},(_,i)=>({
+    id:'t'+i,title:'任务'+i,project_id:i%2?'p':null,bot_id:i%2?'lan':'he',updated_at:500-i
+  }))
+  db.runs=db.threads.map((t,i)=>({
+    id:'r'+i,status:'running',thread_id:t.id,bot_id:t.bot_id,node_id:'b',
+    kind:'answer',created_at:500-i,updated_at:500-i,provider:'local'
+  }))
+  detail={messages:[],events:[]}`)
+  assert.match(run('home()'),/进行中<b>10/)
+  assert.match(run("view={page:'project',id:'p'};projectPage()"),/5 个对话/)
+  assert.match(run('privatePage()'),/任务8/)
+  assert.match(run("view={page:'thread',id:'t1'};chat()"),/cancel:r1/)
+  assert.match(run("traceBody('r1')"),/离线整理/)
+  assert.match(run('composer()'),/等待当前任务结束/)
+  assert.equal(run("sidebar();($('#rail').innerHTML.match(/data-act=\"thread:/g)||[]).length"),10)
+  for(const render of ['bots()','memory()','nodes()',"(view={id:'lan'},profile())"]) {
+    assert.doesNotMatch(run(render),/undefined/)
+  }
+})

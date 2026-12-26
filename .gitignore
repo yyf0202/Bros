@@ -1,0 +1,16 @@
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.db*
+*.sqlite*
+.env*
+.DS_Store
+*.log
+*.pem
+*.key
+*.zip
+dist/
+node_modules/
+.bros/
+.ruff_cache/
